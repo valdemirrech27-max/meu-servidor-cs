@@ -1,14 +1,15 @@
 FROM ubuntu:22.04
 ENV DEBIAN_FRONTEND=noninteractive
 
-# 1. Dependencias essenciais em uma unica camada
+# 1. Dependencias de execucao e compilacao (caso precise compilar cs_amd64.so)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates python3 nodejs npm libc6 libstdc++6 libgcc-s1 coreutils iproute2 unzip wget tar \
+    ca-certificates python3 nodejs npm libc6 libstdc++6 libgcc-s1 \
+    coreutils iproute2 unzip wget tar file git g++ cmake make libsdl2-dev \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /server
 
-# 2. Busca e baixa automaticamente a release Linux 64-bit mais recente do Xash3D FWGS
+# 2. Baixa e organiza o motor oficial Xash3D FWGS Linux (64-bit)
 RUN python3 -c 'import json, urllib.request; \
 req = urllib.request.Request("https://api.github.com/repos/FWGS/xash3d-fwgs/releases", headers={"User-Agent": "DockerBuild"}); \
 releases = json.loads(urllib.request.urlopen(req).read().decode()); \
@@ -30,23 +31,43 @@ urllib.request.urlretrieve(url, "/tmp/xash.tar.gz")' \
        done \
     && chmod +x /server/xashds
 
-# 3. Extracao dos pacotes, organizacao de pastas e garantia de .so 64-bit
+# 3. Extrai os pacotes do servidor, normaliza nomes e gera gfx.wad
 COPY parte*.zip /server/
 RUN for f in /server/parte*.zip; do unzip -oq "$f"; rm -f "$f"; done \
     && CSTRIKE_DIR=$(find /server -maxdepth 3 -name cstrike -type d | head -n 1) \
     && if [ -n "$CSTRIKE_DIR" ] && [ "$CSTRIKE_DIR" != "/server/cstrike" ]; then cp -rn "$CSTRIKE_DIR" /server/; fi \
     && VALVE_DIR=$(find /server -maxdepth 3 -name valve -type d | head -n 1) \
     && if [ -n "$VALVE_DIR" ] && [ "$VALVE_DIR" != "/server/valve" ]; then cp -rn "$VALVE_DIR" /server/; fi \
-    && mkdir -p /server/valve/dlls /server/cstrike/dlls \
-    && if [ ! -f /server/cstrike/dlls/cs_amd64.so ]; then \
-         EXISTING_SO=$(find /server/cstrike/dlls /server/valve/dlls -name "*.so" | head -n 1); \
-         if [ -n "$EXISTING_SO" ]; then ln -sf "$EXISTING_SO" /server/cstrike/dlls/cs_amd64.so; fi; \
-       fi \
+    && mkdir -p /server/valve/dlls /server/cstrike/dlls /server/cstrike/maps \
     && printf 'sv_lan 1\nport 27015\nhostname "CS 1.6 Web Server"\n' > /server/cstrike/server.cfg \
     && python3 -c "import struct; data=b'\x00'*16384; hdr=struct.pack('<4sII',b'WAD3',1,12+len(data)); entry=struct.pack('<IIIccH16s',12,len(data),len(data),b'B',b'\x00',0,b'CONCHARS'); open('/server/valve/gfx.wad','wb').write(hdr+data+entry)" \
     && cp -f /server/valve/gfx.wad /server/cstrike/gfx.wad
 
-# 4. Proxy HTTP + WebSocket-UDP lendo a coluna correta (cols[4]) do ss -uln
+# 4. Garante biblioteca 64-bit Linux (cs_amd64.so) compilando do codigo oficial se o zip so tiver mp.dll
+RUN HAS_64SO=0; \
+    for so in /server/cstrike/dlls/*.so; do \
+      if [ -f "$so" ] && file "$so" | grep -q "x86-64"; then \
+        cp -f "$so" /server/cstrike/dlls/cs_amd64.so; \
+        cp -f "$so" /server/cstrike/dlls/cs.so; \
+        HAS_64SO=1; \
+      fi; \
+    done; \
+    if [ "$HAS_64SO" -eq 0 ]; then \
+      echo "Compilando cs_amd64.so nativo para Linux 64-bit..."; \
+      git clone --depth 1 --recursive https://github.com/FWGS/cs16-client.git /tmp/cs16 && \
+      cd /tmp/cs16 && \
+      if [ -f waf ]; then \
+        python3 ./waf configure -T release --64bits && python3 ./waf build; \
+      else \
+        cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j$(nproc); \
+      fi && \
+      BUILT_SO=$(find /tmp/cs16 -name "cs*.so" -o -name "server*.so" | head -n 1) && \
+      cp -f "$BUILT_SO" /server/cstrike/dlls/cs_amd64.so && \
+      cp -f "$BUILT_SO" /server/cstrike/dlls/cs.so && \
+      rm -rf /tmp/cs16; \
+    fi
+
+# 5. Proxy HTTP + WebSocket-UDP (encaminha handshake OOB e pacotes normais de gameplay)
 RUN mkdir -p /server/proxy && cd /server/proxy && npm init -y && npm install ws
 RUN cat << 'EOF' > /server/proxy/index.js
 const { exec } = require("child_process");
@@ -127,19 +148,25 @@ wss.on("connection", (ws) => {
   });
 
   udp.on("message", (msg, rinfo) => {
-    console.log("TX UDP de :" + rinfo.port + " (" + msg.length + "b)");
     if (ws.readyState === WebSocket.OPEN) {
       ws.send(prefix ? Buffer.concat([prefix, msg]) : msg);
     }
   });
 
   ws.on("message", (data) => {
-    refreshPorts();
     const buf = Buffer.from(data);
+    if (buf.length === 0) return;
+
     const idx = buf.indexOf(Buffer.from([0xff, 0xff, 0xff, 0xff]));
-    const payload = idx > 0 ? buf.slice(idx) : (idx === 0 ? buf : null);
-    if (idx > 0) prefix = buf.slice(0, idx);
-    if (payload && !closed) {
+    if (idx > 0) {
+      prefix = buf.slice(0, idx);
+    }
+
+    const payload = prefix && buf.length > prefix.length && buf.slice(0, prefix.length).equals(prefix)
+      ? buf.slice(prefix.length)
+      : buf;
+
+    if (payload.length > 0 && !closed) {
       cachedPorts.forEach((p) => udp.send(payload, p, "127.0.0.1"));
     }
   });
@@ -153,19 +180,26 @@ server.listen(PORT, "0.0.0.0", () => {
 });
 EOF
 
-# 5. Script de inicializacao usando +port 27015 e protegido contra CRLF
+# 6. Script de inicializacao com deteccao automatica de mapa e protecao contra CRLF
 RUN cat << 'EOF' > /server/start.sh
 #!/bin/sh
 cd /server
-echo "=== Arquivos em /server/cstrike/dlls ==="
-ls -la /server/cstrike/dlls
 
+MAP_NAME="de_dust2"
+if [ ! -f "/server/cstrike/maps/de_dust2.bsp" ]; then
+  FIRST_BSP=$(find /server/cstrike/maps -maxdepth 1 -iname "*.bsp" | head -n 1)
+  if [ -n "$FIRST_BSP" ]; then
+    MAP_NAME=$(basename "$FIRST_BSP" .bsp)
+  fi
+fi
+
+echo "=== Iniciando proxy e servidor no mapa: $MAP_NAME ==="
 node /server/proxy/index.js &
 sleep 1
 
 while true; do
   echo "=== Iniciando xashds ==="
-  stdbuf -oL -eL ./xashds -game cstrike +ip 0.0.0.0 +port 27015 +clientport 27005 +sv_lan 1 +map de_dust2 +maxplayers 16 -console 2>&1
+  stdbuf -oL -eL ./xashds -game cstrike +ip 0.0.0.0 +port 27015 +sv_lan 1 +map "$MAP_NAME" +maxplayers 16 -console 2>&1
   echo "=== xashds saiu com codigo $? ==="
   sleep 5
 done
