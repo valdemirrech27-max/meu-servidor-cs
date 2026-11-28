@@ -1,10 +1,11 @@
 FROM ubuntu:22.04
 ENV DEBIAN_FRONTEND=noninteractive
 
-# 1. Dependencias de execucao e compilacao (caso precise compilar cs_amd64.so)
+# 1. Dependencias essenciais (inclui xz-utils, fontconfig e freetype para garantir compatibilidade)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates python3 nodejs npm libc6 libstdc++6 libgcc-s1 \
-    coreutils iproute2 unzip wget tar file git g++ cmake make libsdl2-dev \
+    coreutils iproute2 unzip wget tar xz-utils file git g++ cmake make \
+    libsdl2-dev libfontconfig1-dev libfreetype6-dev \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /server
@@ -43,7 +44,7 @@ RUN for f in /server/parte*.zip; do unzip -oq "$f"; rm -f "$f"; done \
     && python3 -c "import struct; data=b'\x00'*16384; hdr=struct.pack('<4sII',b'WAD3',1,12+len(data)); entry=struct.pack('<IIIccH16s',12,len(data),len(data),b'B',b'\x00',0,b'CONCHARS'); open('/server/valve/gfx.wad','wb').write(hdr+data+entry)" \
     && cp -f /server/valve/gfx.wad /server/cstrike/gfx.wad
 
-# 4. Garante biblioteca 64-bit Linux (cs_amd64.so) compilando do codigo oficial se o zip so tiver mp.dll
+# 4. Obtem biblioteca 64-bit Linux (cs_amd64.so) sem compilar, baixando do FWGS Oficial
 RUN HAS_64SO=0; \
     for so in /server/cstrike/dlls/*.so; do \
       if [ -f "$so" ] && file "$so" | grep -q "x86-64"; then \
@@ -53,21 +54,33 @@ RUN HAS_64SO=0; \
       fi; \
     done; \
     if [ "$HAS_64SO" -eq 0 ]; then \
-      echo "Compilando cs_amd64.so nativo para Linux 64-bit..."; \
-      git clone --depth 1 --recursive https://github.com/FWGS/cs16-client.git /tmp/cs16 && \
-      cd /tmp/cs16 && \
-      if [ -f waf ]; then \
-        python3 ./waf configure -T release --64bits && python3 ./waf build; \
+      echo "Baixando cs_amd64.so pre-compilado oficial do Github..."; \
+      mkdir -p /tmp/cs16_ext; \
+      python3 -c 'import json, urllib.request; \
+      req = urllib.request.Request("https://api.github.com/repos/FWGS/cs16-client/releases", headers={"User-Agent": "DockerBuild"}); \
+      releases = json.loads(urllib.request.urlopen(req).read().decode()); \
+      assets = [a["browser_download_url"] for r in releases for a in r.get("assets", []) if "linux" in a["name"].lower() and ("amd64" in a["name"].lower() or "x86_64" in a["name"].lower()) and ("tar." in a["name"])]; \
+      if assets: urllib.request.urlretrieve(assets[0], "/tmp/cs16.tar")' || true; \
+      if [ -f "/tmp/cs16.tar" ]; then \
+        tar -xf /tmp/cs16.tar -C /tmp/cs16_ext || true; \
+      fi; \
+      BUILT_SO=$(find /tmp/cs16_ext -name "cs.so" -o -name "cs_amd64.so" | head -n 1); \
+      if [ -n "$BUILT_SO" ]; then \
+        echo "DLL baixada com sucesso: $BUILT_SO"; \
+        cp -f "$BUILT_SO" /server/cstrike/dlls/cs_amd64.so; \
+        cp -f "$BUILT_SO" /server/cstrike/dlls/cs.so; \
       else \
-        cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j$(nproc); \
-      fi && \
-      BUILT_SO=$(find /tmp/cs16 -name "cs*.so" -o -name "server*.so" | head -n 1) && \
-      cp -f "$BUILT_SO" /server/cstrike/dlls/cs_amd64.so && \
-      cp -f "$BUILT_SO" /server/cstrike/dlls/cs.so && \
-      rm -rf /tmp/cs16; \
+        echo "Fallback: Compilando via CMake..."; \
+        git clone --depth 1 --recursive https://github.com/FWGS/cs16-client.git /tmp/cs16_src && \
+        cd /tmp/cs16_src && cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j$(nproc) && \
+        BUILT_SO=$(find /tmp/cs16_src -name "cs.so" -o -name "cs_amd64.so" | head -n 1) && \
+        cp -f "$BUILT_SO" /server/cstrike/dlls/cs_amd64.so && \
+        cp -f "$BUILT_SO" /server/cstrike/dlls/cs.so; \
+      fi; \
+      rm -rf /tmp/cs16* /tmp/cs16_ext /tmp/cs16_src; \
     fi
 
-# 5. Proxy HTTP + WebSocket-UDP (encaminha handshake OOB e pacotes normais de gameplay)
+# 5. Proxy HTTP + WebSocket-UDP (encaminha handshake e movimentacao)
 RUN mkdir -p /server/proxy && cd /server/proxy && npm init -y && npm install ws
 RUN cat << 'EOF' > /server/proxy/index.js
 const { exec } = require("child_process");
@@ -104,7 +117,7 @@ function refreshPorts() {
     if (found.size) {
       const next = [...found];
       if (next.join(",") !== cachedPorts.join(",")) {
-        console.log("Portas UDP do xashds detectadas:", next.join(","));
+        console.log("Portas UDP do servidor Xash3D prontas:", next.join(","));
       }
       cachedPorts = next;
     }
@@ -144,7 +157,7 @@ wss.on("connection", (ws) => {
   udp.bind(0, () => {
     myPort = udp.address().port;
     activeNodePorts.add(myPort);
-    console.log("Cliente WS conectado! Portas alvo UDP:", cachedPorts.join(","));
+    console.log("Jogador conectando! Alvo UDP:", cachedPorts.join(","));
   });
 
   udp.on("message", (msg, rinfo) => {
@@ -176,7 +189,7 @@ wss.on("connection", (ws) => {
 });
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log("Proxy listening on 0.0.0.0:" + PORT);
+  console.log("Proxy WebSocket-UDP escutando na porta " + PORT);
 });
 EOF
 
@@ -198,9 +211,9 @@ node /server/proxy/index.js &
 sleep 1
 
 while true; do
-  echo "=== Iniciando xashds ==="
+  echo "=== Iniciando servidor CS 1.6 (xashds) ==="
   stdbuf -oL -eL ./xashds -game cstrike +ip 0.0.0.0 +port 27015 +sv_lan 1 +map "$MAP_NAME" +maxplayers 16 -console 2>&1
-  echo "=== xashds saiu com codigo $? ==="
+  echo "=== xashds caiu com codigo $? ==="
   sleep 5
 done
 EOF
