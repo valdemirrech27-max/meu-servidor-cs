@@ -42,11 +42,11 @@ RUN for f in /server/parte*.zip; do unzip -oq "$f"; rm -f "$f"; done \
          EXISTING_SO=$(find /server/cstrike/dlls /server/valve/dlls -name "*.so" | head -n 1); \
          if [ -n "$EXISTING_SO" ]; then ln -sf "$EXISTING_SO" /server/cstrike/dlls/cs_amd64.so; fi; \
        fi \
-    && printf 'sv_lan 1\nhostname "CS 1.6 Web Server"\n' > /server/cstrike/server.cfg \
+    && printf 'sv_lan 1\nport 27015\nhostname "CS 1.6 Web Server"\n' > /server/cstrike/server.cfg \
     && python3 -c "import struct; data=b'\x00'*16384; hdr=struct.pack('<4sII',b'WAD3',1,12+len(data)); entry=struct.pack('<IIIccH16s',12,len(data),len(data),b'B',b'\x00',0,b'CONCHARS'); open('/server/valve/gfx.wad','wb').write(hdr+data+entry)" \
     && cp -f /server/valve/gfx.wad /server/cstrike/gfx.wad
 
-# 4. Proxy HTTP + WebSocket-UDP com deteccao da porta local real via ss -uln
+# 4. Proxy HTTP + WebSocket-UDP lendo a coluna correta (cols[4]) do ss -uln
 RUN mkdir -p /server/proxy && cd /server/proxy && npm init -y && npm install ws
 RUN cat << 'EOF' > /server/proxy/index.js
 const { exec } = require("child_process");
@@ -69,8 +69,9 @@ function refreshPorts() {
     const found = new Set();
     for (const line of out.split("\n")) {
       const cols = line.trim().split(/\s+/);
-      if (cols[3]) {
-        const m = cols[3].match(/:(\d+)$/);
+      const localCol = cols[0] === "udp" ? cols[4] : cols[3];
+      if (localCol) {
+        const m = localCol.match(/:(\d+)$/);
         if (m) {
           const p = Number(m[1]);
           if (p > 1024 && !activeNodePorts.has(p)) {
@@ -152,7 +153,7 @@ server.listen(PORT, "0.0.0.0", () => {
 });
 EOF
 
-# 5. Script de inicializacao protegido contra CRLF (\r)
+# 5. Script de inicializacao usando +port 27015 e protegido contra CRLF
 RUN cat << 'EOF' > /server/start.sh
 #!/bin/sh
 cd /server
@@ -164,7 +165,7 @@ sleep 1
 
 while true; do
   echo "=== Iniciando xashds ==="
-  stdbuf -oL -eL ./xashds -game cstrike -port 27015 +sv_lan 1 +map de_dust2 +maxplayers 16 -console 2>&1
+  stdbuf -oL -eL ./xashds -game cstrike +ip 0.0.0.0 +port 27015 +clientport 27005 +sv_lan 1 +map de_dust2 +maxplayers 16 -console 2>&1
   echo "=== xashds saiu com codigo $? ==="
   sleep 5
 done
