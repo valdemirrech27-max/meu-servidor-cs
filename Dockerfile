@@ -42,7 +42,7 @@ RUN mkdir -p /server/extracted /server/valve/dlls /server/cstrike/dlls /server/c
     && python3 -c "import struct; data=b'\x00'*16384; hdr=struct.pack('<4sII',b'WAD3',1,12+len(data)); entry=struct.pack('<IIIccH16s',12,len(data),len(data),b'B',b'\x00',0,b'CONCHARS'); open('/server/valve/gfx.wad','wb').write(hdr+data+entry)" \
     && cp -f /server/valve/gfx.wad /server/cstrike/gfx.wad
 
-# 4. Compila a biblioteca do servidor (cs_amd64.so) com flags de compatibilidade para GCC 11
+# 4. Compila a biblioteca dedicada do servidor (cs_amd64.so) a partir do FWGS/hlsdk-portable
 RUN set -e; \
     HAS_64SO=0; \
     for so in /server/cstrike/dlls/*.so; do \
@@ -54,19 +54,22 @@ RUN set -e; \
       fi; \
     done; \
     if [ "$HAS_64SO" -eq 0 ]; then \
-      echo "Compilando cs_amd64.so nativo via waf (GCC 11 compat + --64bits -j1)..."; \
-      git clone --depth 1 --recursive https://github.com/FWGS/cs16-client.git /tmp/cs16_src; \
-      cd /tmp/cs16_src; \
+      BRANCH=$(git ls-remote --heads https://github.com/FWGS/hlsdk-portable.git | grep -Eo 'refs/heads/(regamedll|cstrike|cs16)' | head -n 1 | sed 's|refs/heads/||'); \
+      if [ -z "$BRANCH" ]; then BRANCH="master"; fi; \
+      echo "Compilando cs_amd64.so nativo a partir de FWGS/hlsdk-portable (branch: $BRANCH)..."; \
+      git clone --depth 1 --recursive -b "$BRANCH" https://github.com/FWGS/hlsdk-portable.git /tmp/cs_server_src; \
+      cd /tmp/cs_server_src; \
       export CXXFLAGS="-fpermissive -Wno-narrowing -w"; \
       export CFLAGS="-w"; \
       (python3 ./waf configure -T release --64bits --dedicated || python3 ./waf configure -T release --64bits); \
-      (python3 ./waf build --targets=server -j1 || python3 ./waf build -j1); \
-      BUILT_SO=$(find /tmp/cs16_src/build -name "*.so" | grep -vE "client|menu" | head -n 1); \
+      python3 ./waf build -j1; \
+      BUILT_SO=$(find /tmp/cs_server_src/build -name "*.so" | head -n 1); \
       if [ -z "$BUILT_SO" ]; then echo "ERRO CRITICO: cs_amd64.so nao foi gerada."; exit 1; fi; \
       echo "DLL do servidor gerada com sucesso: $BUILT_SO"; \
+      file "$BUILT_SO"; \
       cp -f "$BUILT_SO" /server/cstrike/dlls/cs_amd64.so; \
       cp -f "$BUILT_SO" /server/cstrike/dlls/cs.so; \
-      rm -rf /tmp/cs16_src; \
+      rm -rf /tmp/cs_server_src; \
     fi
 
 # 5. Proxy HTTP + WebSocket-UDP
