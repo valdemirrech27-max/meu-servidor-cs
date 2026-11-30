@@ -145,111 +145,83 @@ RUN cd /server/proxy && npm install ws@8
 
 # Cria o index.js do proxy (conteúdo igual ao seu, mantido)
 RUN cat << 'EOF' > /server/proxy/index.js
-const http = require("http");
-const WebSocket = require("ws");
-const dgram = require("dgram");
+# 5. Proxy HTTP + WebSocket -> UDP
+RUN mkdir -p /server/proxy && cd /server/proxy && npm init -y && npm install ws@8
 
-const PORT = Number(process.env.PORT) || 8080;
-const XASH_PORT = Number(process.env.XASH_PORT) || 27015;
-
-const server = http.createServer((req, res) => {
-  res.writeHead(200, { "Content-Type": "text/plain" });
-  res.end("OK");
-});
-
-const wss = new WebSocket.Server({ server });
-
-wss.on("connection", (ws) => {
-  const udp = dgram.createSocket("udp4");
-  let prefix = null;
-  let closed = false;
-  let txCount = 0;
-
-  const cleanup = () => {
-    if (closed) return;
-    closed = true;
-    try { udp.close(); } catch (e) {}
-    try { ws.close(); } catch (e) {}
-  };
-
-  udp.on("error", (err) => {
-    console.error("Erro UDP:", err.message);
-    cleanup();
-  });
-
-  udp.bind(0, () => {
-    console.log("Jogador conectando! Alvo UDP: 127.0.0.1:" + XASH_PORT);
-  });
-
-  udp.on("message", (msg, rinfo) => {
-    if (txCount < 5) {
-      txCount++;
-      console.log("UDP de :" + rinfo.port + " (" + msg.length + "b)");
-    }
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(prefix ? Buffer.concat([prefix, msg]) : msg);
-    }
-  });
-
-  ws.on("message", (data) => {
-    const buf = Buffer.from(data);
-    if (buf.length === 0 || closed) return;
-
-    const idx = buf.indexOf(Buffer.from([0xff, 0xff, 0xff, 0xff]));
-    if (idx > 0) {
-      prefix = buf.slice(0, idx);
-    }
-
-    const payload = prefix && buf.length > prefix.length && buf.slice(0, prefix.length).equals(prefix)
-      ? buf.slice(prefix.length)
-      : buf;
-
-    if (payload.length > 0) {
-      udp.send(payload, XASH_PORT, "127.0.0.1");
-    }
-  });
-
-  ws.on("close", cleanup);
-  ws.on("error", cleanup);
-});
-
-server.listen(PORT, "0.0.0.0", () => {
-  console.log("Proxy escutando porta " + PORT);
-});
-EOF
-
-# 6. Script de inicialização (mantido)
-RUN cat << 'EOF' > /server/start.sh
-#!/bin/sh
-cd /server
-
-echo "=== Conteudo de /server/cstrike/dlls ==="
-ls -la /server/cstrike/dlls
-echo "=== Mapas disponiveis em /server/cstrike/maps ==="
-ls -la /server/cstrike/maps | head -n 15
-
-MAP_NAME="de_dust2"
-if [ ! -f "/server/cstrike/maps/de_dust2.bsp" ]; then
-  FIRST_BSP=$(find /server/cstrike/maps -maxdepth 1 -name "*.bsp" | head -n 1)
-  if [ -n "$FIRST_BSP" ]; then
-    MAP_NAME=$(basename "$FIRST_BSP" .bsp)
-  fi
-fi
-
-echo "=== Iniciando proxy e servidor no mapa: $MAP_NAME ==="
-node /server/proxy/index.js &
-sleep 1
-
-while true; do
-  echo "=== Iniciando servidor CS 1.6 (xashds) ==="
-  ./xashds -game cstrike -port 27015 +ip 0.0.0.0 +sv_lan 1 +map "$MAP_NAME" +maxplayers 16 -console 2>&1
-  echo "=== xashds saiu com codigo $? ==="
-  sleep 5
-done
-EOF
-
-RUN sed -i 's/\r$//' /server/start.sh /server/proxy/index.js && chmod +x /server/start.sh
-
+# Cria o index.js do proxy usando printf para evitar problemas de heredoc
+RUN printf '%s\n' \
+'const http = require("http");' \
+'const WebSocket = require("ws");' \
+'const dgram = require("dgram");' \
+'' \
+'const PORT = Number(process.env.PORT) || 8080;' \
+'const XASH_PORT = Number(process.env.XASH_PORT) || 27015;' \
+'' \
+'const server = http.createServer((req, res) => {' \
+'  res.writeHead(200, { "Content-Type": "text/plain" });' \
+'  res.end("OK");' \
+'});' \
+'' \
+'const wss = new WebSocket.Server({ server });' \
+'' \
+'wss.on("connection", (ws) => {' \
+'  const udp = dgram.createSocket("udp4");' \
+'  let prefix = null;' \
+'  let closed = false;' \
+'  let txCount = 0;' \
+'' \
+'  const cleanup = () => {' \
+'    if (closed) return;' \
+'    closed = true;' \
+'    try { udp.close(); } catch (e) {}' \
+'    try { ws.close(); } catch (e) {}' \
+'  };' \
+'' \
+'  udp.on("error", (err) => {' \
+'    console.error("Erro UDP:", err.message);' \
+'    cleanup();' \
+'  });' \
+'' \
+'  udp.bind(0, () => {' \
+'    console.log("Jogador conectando! Alvo UDP: 127.0.0.1:" + XASH_PORT);' \
+'  });' \
+'' \
+'  udp.on("message", (msg, rinfo) => {' \
+'    if (txCount < 5) {' \
+'      txCount++;' \
+'      console.log("UDP de :" + rinfo.port + " (" + msg.length + "b)");' \
+'    }' \
+'    if (ws.readyState === WebSocket.OPEN) {' \
+'      ws.send(prefix ? Buffer.concat([prefix, msg]) : msg);' \
+'    }' \
+'  });' \
+'' \
+'  ws.on("message", (data) => {' \
+'    const buf = Buffer.from(data);' \
+'    if (buf.length === 0 || closed) return;' \
+'' \
+'    const idx = buf.indexOf(Buffer.from([0xff, 0xff, 0xff, 0xff]));' \
+'    if (idx > 0) {' \
+'      prefix = buf.slice(0, idx);' \
+'    }' \
+'' \
+'    const payload = prefix && buf.length > prefix.length && buf.slice(0, prefix.length).equals(prefix)' \
+'      ? buf.slice(prefix.length)' \
+'      : buf;' \
+'' \
+'    if (payload.length > 0) {' \
+'      udp.send(payload, XASH_PORT, "127.0.0.1");' \
+'    }' \
+'  });' \
+'' \
+'  ws.on("close", cleanup);' \
+'  ws.on("error", cleanup);' \
+'});' \
+'' \
+'server.listen(PORT, "0.0.0.0", () => {' \
+'  console.log("Proxy escutando porta " + PORT);' \
+'});' \
+> /server/proxy/index.js
 ENV LD_LIBRARY_PATH=/server:/server/valve/dlls:/server/cstrike/dlls
 EXPOSE 8080
 CMD ["/bin/sh", "/server/start.sh"]
