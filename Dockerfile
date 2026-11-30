@@ -1,124 +1,149 @@
+# syntax=docker/dockerfile:1.4
 FROM ubuntu:22.04
 ENV DEBIAN_FRONTEND=noninteractive
 
-# 1. Dependencias essenciais e bibliotecas de build (inclui libsdl2-dev para o waf)
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates python3 nodejs npm libc6 libstdc++6 libgcc-s1 \
-    coreutils iproute2 unzip wget tar xz-utils file git g++ gcc make cmake pkg-config libsdl2-dev \
+# 1. Dependencias. O CS 1.6 original (cs.so) e 32-bit, entao o engine tambem precisa ser 32-bit.
+RUN dpkg --add-architecture i386 \
+    && apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates python3 nodejs npm \
+    coreutils unzip wget tar xz-utils file git make pkg-config \
+    gcc g++ gcc-multilib g++-multilib \
+    libc6:i386 libstdc++6:i386 libgcc-s1:i386 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /server
 
-# 2. Clona e compila o motor oficial Xash3D FWGS Linux 64-bit com --64bits
+# 2. Compila o Xash3D FWGS (dedicated server, 32-bit, que e o padrao em x86_64)
 RUN set -e; \
-    echo "Clonando e compilando Xash3D FWGS (64-bit)..."; \
-    git clone --depth 1 --recursive https://github.com/FWGS/xash3d-fwgs.git /tmp/xash_src; \
+    echo "Clonando e compilando Xash3D FWGS (32-bit dedicated)..."; \
+    git clone --depth 1 --recursive --shallow-submodules https://github.com/FWGS/xash3d-fwgs.git /tmp/xash_src; \
     cd /tmp/xash_src; \
-    (python3 ./waf configure -T release --64bits --dedicated || python3 ./waf configure -T release --64bits); \
-    python3 ./waf build -j1; \
-    find /tmp/xash_src/build -type f \( -name "xashds" -o -name "xash" -o -name "*.so" \) -exec cp -f {} /server/ \; ; \
-    if [ ! -f /server/xashds ] && [ -f /server/xash ]; then cp -f /server/xash /server/xashds; fi; \
-    if [ ! -f /server/xashds ]; then echo "ERRO CRITICO: xashds nao foi gerado."; exit 1; fi; \
+    export PKG_CONFIG_PATH=/usr/lib/i386-linux-gnu/pkgconfig; \
+    python3 ./waf configure -T release --dedicated; \
+    python3 ./waf build -j2; \
+    find build -type f -name "*.so" -exec cp -f {} /server/ \; ; \
+    EXE=$(find build -type f \( -name "xashds" -o -name "xash" -o -name "xash3d" \) | head -n 1); \
+    if [ -z "$EXE" ]; then echo "ERRO CRITICO: executavel do Xash3D nao foi gerado."; exit 1; fi; \
+    cp -f "$EXE" /server/xashds; \
     chmod +x /server/xashds; \
-    rm -rf /tmp/xash_src
+    file /server/xashds; \
+    file /server/xashds | grep -q "32-bit" || { echo "ERRO CRITICO: engine nao e 32-bit."; exit 1; }; \
+    cd /; rm -rf /tmp/xash_src
 
-# 3. Extrai ZIPs, organiza cstrike/valve, garante mapas em cstrike/maps e converte tudo para minusculo
+# 3. Extrai os ZIPs e organiza cstrike/valve
 COPY parte*.zip /server/
-RUN mkdir -p /server/extracted /server/valve/dlls /server/cstrike/dlls /server/cstrike/maps \
-    && for f in /server/parte*.zip; do unzip -oq "$f" -d /server/extracted; rm -f "$f"; done \
-    && CSTRIKE_DIR=$(find /server/extracted -maxdepth 4 -iname "cstrike" -type d | head -n 1) \
-    && if [ -n "$CSTRIKE_DIR" ]; then cp -rn "$CSTRIKE_DIR"/. /server/cstrike/; fi \
-    && VALVE_DIR=$(find /server/extracted -maxdepth 4 -iname "valve" -type d | head -n 1) \
-    && if [ -n "$VALVE_DIR" ]; then cp -rn "$VALVE_DIR"/. /server/valve/; fi \
-    && for d in maps models sprites sound overviews gfx media resource dlls; do \
-         FOUND_DIR=$(find /server/extracted -maxdepth 3 -iname "$d" -type d | head -n 1); \
-         if [ -n "$FOUND_DIR" ]; then cp -rn "$FOUND_DIR"/. "/server/cstrike/$d/"; fi; \
-       done \
-    && find /server/extracted -iname "*.bsp" -exec cp -n {} /server/cstrike/maps/ \; \
-    && find /server/extracted -iname "*.wad" -exec cp -n {} /server/cstrike/ \; \
-    && rm -rf /server/extracted \
-    && python3 -c 'import os; [os.rename(os.path.join(r, n), os.path.join(r, n.lower())) for base in ("/server/cstrike", "/server/valve") for r, d, f in os.walk(base, topdown=False) for n in f+d if n != n.lower()]' \
-    && printf 'sv_lan 1\nhostname "CS 1.6 Web Server"\n' > /server/cstrike/server.cfg \
-    && python3 -c "import struct; data=b'\x00'*16384; hdr=struct.pack('<4sII',b'WAD3',1,12+len(data)); entry=struct.pack('<IIIccH16s',12,len(data),len(data),b'B',b'\x00',0,b'CONCHARS'); open('/server/valve/gfx.wad','wb').write(hdr+data+entry)" \
-    && cp -f /server/valve/gfx.wad /server/cstrike/gfx.wad
+RUN <<'EOF'
+set -e
+mkdir -p /server/extracted /server/valve/dlls /server/cstrike/dlls /server/cstrike/maps
 
-# 4. Compila a biblioteca dedicada do servidor (cs_amd64.so) a partir do FWGS/hlsdk-portable
-RUN set -e; \
-    HAS_64SO=0; \
-    for so in /server/cstrike/dlls/*.so; do \
-      if [ -f "$so" ] && file "$so" | grep -q "x86-64"; then \
-        cp -f "$so" /server/cstrike/dlls/cs_amd64.so; \
-        cp -f "$so" /server/cstrike/dlls/cs.so; \
-        HAS_64SO=1; \
-        break; \
-      fi; \
-    done; \
-    if [ "$HAS_64SO" -eq 0 ]; then \
-      BRANCH=$(git ls-remote --heads https://github.com/FWGS/hlsdk-portable.git | grep -Eo 'refs/heads/(regamedll|cstrike|cs16)' | head -n 1 | sed 's|refs/heads/||'); \
-      if [ -z "$BRANCH" ]; then BRANCH="master"; fi; \
-      echo "Compilando cs_amd64.so nativo a partir de FWGS/hlsdk-portable (branch: $BRANCH)..."; \
-      git clone --depth 1 --recursive -b "$BRANCH" https://github.com/FWGS/hlsdk-portable.git /tmp/cs_server_src; \
-      cd /tmp/cs_server_src; \
-      export CXXFLAGS="-fpermissive -Wno-narrowing -w"; \
-      export CFLAGS="-w"; \
-      (python3 ./waf configure -T release --64bits --dedicated || python3 ./waf configure -T release --64bits); \
-      python3 ./waf build -j1; \
-      BUILT_SO=$(find /tmp/cs_server_src/build -name "*.so" | head -n 1); \
-      if [ -z "$BUILT_SO" ]; then echo "ERRO CRITICO: cs_amd64.so nao foi gerada."; exit 1; fi; \
-      echo "DLL do servidor gerada com sucesso: $BUILT_SO"; \
-      file "$BUILT_SO"; \
-      cp -f "$BUILT_SO" /server/cstrike/dlls/cs_amd64.so; \
-      cp -f "$BUILT_SO" /server/cstrike/dlls/cs.so; \
-      rm -rf /tmp/cs_server_src; \
+for f in /server/parte*.zip; do
+  unzip -oq "$f" -d /server/extracted || [ $? -eq 1 ]
+  rm -f "$f"
+done
+
+CSTRIKE_DIR=$(find /server/extracted -maxdepth 4 -type d -iname "cstrike" | head -n 1)
+VALVE_DIR=$(find /server/extracted -maxdepth 4 -type d -iname "valve" | head -n 1)
+
+if [ -n "$CSTRIKE_DIR" ]; then
+  cp -rn "$CSTRIKE_DIR"/. /server/cstrike/
+else
+  for d in maps models sprites sound overviews gfx media resource dlls; do
+    FOUND_DIR=$(find /server/extracted -maxdepth 3 -type d -iname "$d" | head -n 1)
+    if [ -n "$FOUND_DIR" ]; then
+      mkdir -p "/server/cstrike/$d"
+      cp -rn "$FOUND_DIR"/. "/server/cstrike/$d/"
     fi
+  done
+fi
 
-# 5. Proxy HTTP + WebSocket-UDP
-RUN mkdir -p /server/proxy && cd /server/proxy && npm init -y && npm install ws
+if [ -n "$VALVE_DIR" ]; then
+  cp -rn "$VALVE_DIR"/. /server/valve/
+fi
+
+find /server/extracted -iname "*.bsp" -exec cp -n {} /server/cstrike/maps/ \;
+find /server/extracted -iname "*.wad" -exec cp -n {} /server/cstrike/ \;
+rm -rf /server/extracted
+EOF
+
+# 3b. Converte nomes para minusculo e cria arquivos essenciais somente se estiverem faltando
+RUN python3 - <<'PY'
+import os, shutil, struct
+
+for base in ("/server/cstrike", "/server/valve"):
+    for root, dirs, files in os.walk(base, topdown=False):
+        for n in files + dirs:
+            low = n.lower()
+            if n == low:
+                continue
+            src = os.path.join(root, n)
+            dst = os.path.join(root, low)
+            if os.path.isdir(src):
+                if os.path.exists(dst):
+                    shutil.copytree(src, dst, dirs_exist_ok=True)
+                    shutil.rmtree(src)
+                else:
+                    os.rename(src, dst)
+            else:
+                os.replace(src, dst)
+
+def ensure(path, content, binary=False):
+    if os.path.exists(path):
+        return
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb" if binary else "w") as f:
+        f.write(content)
+
+# gfx.wad minimo (so cria se nao existir)
+data = b"\x00" * 16384
+hdr = struct.pack("<4sII", b"WAD3", 1, 12 + len(data))
+entry = struct.pack("<IIIBBH16s", 12, len(data), len(data), 0x42, 0, 0, b"CONCHARS")
+wad = hdr + data + entry
+ensure("/server/valve/gfx.wad", wad, True)
+ensure("/server/cstrike/gfx.wad", wad, True)
+
+ensure("/server/valve/liblist.gam",
+       'game "Half-Life"\n'
+       'gamedll "dlls\\hl.dll"\n'
+       'gamedll_linux "dlls/hl.so"\n'
+       'type "singleplayer_only"\n')
+
+ensure("/server/cstrike/liblist.gam",
+       'game "Counter-Strike"\n'
+       'startmap "de_dust2"\n'
+       'trainmap "de_dust2"\n'
+       'mpentity "info_player_start"\n'
+       'gamedll "dlls\\mp.dll"\n'
+       'gamedll_linux "dlls/cs.so"\n'
+       'type "multiplayer_only"\n')
+
+ensure("/server/cstrike/server.cfg", 'sv_lan 1\nhostname "CS 1.6 Web Server"\n')
+PY
+
+# 4. Valida a DLL do servidor (cs.so 32-bit original do CS 1.6, vinda dos ZIPs)
+RUN <<'EOF'
+set -e
+SO=$(find /server/cstrike/dlls -maxdepth 1 -type f -name "*.so" | head -n 1)
+if [ -z "$SO" ]; then
+  echo "ERRO CRITICO: nenhuma DLL de servidor (.so) em cstrike/dlls."
+  echo "Inclua o cs.so (Linux 32-bit) do CS 1.6 dentro dos arquivos parte*.zip."
+  exit 1
+fi
+file "$SO"
+file "$SO" | grep -q "32-bit" || { echo "ERRO CRITICO: $SO nao e 32-bit."; exit 1; }
+if [ "$SO" != "/server/cstrike/dlls/cs.so" ]; then
+  cp -f "$SO" /server/cstrike/dlls/cs.so
+fi
+EOF
+
+# 5. Proxy HTTP + WebSocket -> UDP
+RUN mkdir -p /server/proxy && cd /server/proxy && npm init -y && npm install ws@8
 RUN cat << 'EOF' > /server/proxy/index.js
-const { exec } = require("child_process");
 const http = require("http");
 const WebSocket = require("ws");
 const dgram = require("dgram");
 
 const PORT = Number(process.env.PORT) || 8080;
-const activeNodePorts = new Set();
-let cachedPorts = [27015];
-let lastScan = 0;
-
-function refreshPorts() {
-  const now = Date.now();
-  if (now - lastScan < 500) return;
-  lastScan = now;
-
-  exec("ss -uln", { encoding: "utf8" }, (err, out) => {
-    if (err || !out) return;
-    const found = new Set();
-    for (const line of out.split("\n")) {
-      const cols = line.trim().split(/\s+/);
-      for (const col of [cols[3], cols[4]]) {
-        if (col) {
-          const m = col.match(/:(\d+)$/);
-          if (m) {
-            const p = Number(m[1]);
-            if (p > 1024 && !activeNodePorts.has(p)) {
-              found.add(p);
-            }
-          }
-        }
-      }
-    }
-    if (found.size) {
-      const next = [...found];
-      if (next.join(",") !== cachedPorts.join(",")) {
-        console.log("Portas UDP do servidor Xash3D prontas:", next.join(","));
-      }
-      cachedPorts = next;
-    }
-  });
-}
-
-setInterval(refreshPorts, 2000);
-refreshPorts();
+const XASH_PORT = Number(process.env.XASH_PORT) || 27015;
 
 const server = http.createServer((req, res) => {
   res.writeHead(200, { "Content-Type": "text/plain" });
@@ -128,19 +153,16 @@ const server = http.createServer((req, res) => {
 const wss = new WebSocket.Server({ server });
 
 wss.on("connection", (ws) => {
-  refreshPorts();
   const udp = dgram.createSocket("udp4");
-  let myPort = 0;
   let prefix = null;
   let closed = false;
   let txCount = 0;
 
   const cleanup = () => {
-    if (!closed) {
-      closed = true;
-      if (myPort) activeNodePorts.delete(myPort);
-      try { udp.close(); } catch (e) {}
-    }
+    if (closed) return;
+    closed = true;
+    try { udp.close(); } catch (e) {}
+    try { ws.close(); } catch (e) {}
   };
 
   udp.on("error", (err) => {
@@ -149,15 +171,13 @@ wss.on("connection", (ws) => {
   });
 
   udp.bind(0, () => {
-    myPort = udp.address().port;
-    activeNodePorts.add(myPort);
-    console.log("Jogador conectando! Alvo UDP:", cachedPorts.join(","));
+    console.log("Jogador conectando! Alvo UDP: 127.0.0.1:" + XASH_PORT);
   });
 
   udp.on("message", (msg, rinfo) => {
     if (txCount < 5) {
       txCount++;
-      console.log("TX UDP de :" + rinfo.port + " (" + msg.length + "b)");
+      console.log("UDP de :" + rinfo.port + " (" + msg.length + "b)");
     }
     if (ws.readyState === WebSocket.OPEN) {
       ws.send(prefix ? Buffer.concat([prefix, msg]) : msg);
@@ -166,7 +186,7 @@ wss.on("connection", (ws) => {
 
   ws.on("message", (data) => {
     const buf = Buffer.from(data);
-    if (buf.length === 0) return;
+    if (buf.length === 0 || closed) return;
 
     const idx = buf.indexOf(Buffer.from([0xff, 0xff, 0xff, 0xff]));
     if (idx > 0) {
@@ -177,8 +197,8 @@ wss.on("connection", (ws) => {
       ? buf.slice(prefix.length)
       : buf;
 
-    if (payload.length > 0 && !closed) {
-      cachedPorts.forEach((p) => udp.send(payload, p, "127.0.0.1"));
+    if (payload.length > 0) {
+      udp.send(payload, XASH_PORT, "127.0.0.1");
     }
   });
 
@@ -191,7 +211,7 @@ server.listen(PORT, "0.0.0.0", () => {
 });
 EOF
 
-# 6. Script de inicializacao usando -port 27015 e protegido contra CRLF
+# 6. Script de inicializacao
 RUN cat << 'EOF' > /server/start.sh
 #!/bin/sh
 cd /server
@@ -215,7 +235,7 @@ sleep 1
 
 while true; do
   echo "=== Iniciando servidor CS 1.6 (xashds) ==="
-  stdbuf -oL -eL ./xashds -game cstrike -port 27015 +ip 0.0.0.0 +sv_lan 1 +map "$MAP_NAME" +maxplayers 16 -console 2>&1
+  ./xashds -game cstrike -port 27015 +ip 0.0.0.0 +sv_lan 1 +map "$MAP_NAME" +maxplayers 16 -console 2>&1
   echo "=== xashds saiu com codigo $? ==="
   sleep 5
 done
