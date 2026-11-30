@@ -1,11 +1,10 @@
 FROM ubuntu:22.04
 ENV DEBIAN_FRONTEND=noninteractive
 
-# 1. Dependencias essenciais e bibliotecas de compilacao
+# 1. Dependencias essenciais e ferramentas de build para o waf
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates python3 nodejs npm libc6 libstdc++6 libgcc-s1 \
-    coreutils iproute2 unzip wget tar xz-utils file git g++ cmake make \
-    libsdl2-dev libgl1-mesa-dev libx11-dev \
+    coreutils iproute2 unzip wget tar xz-utils file git g++ make pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /server
@@ -32,24 +31,27 @@ urllib.request.urlretrieve(url, "/tmp/xash.tar.gz")' \
        done \
     && chmod +x /server/xashds
 
-# 3. Extrai ZIP, organiza pastas (mesmo se o zip nao tiver subpasta cstrike/) e converte para minusculo
+# 3. Extrai ZIPs, organiza cstrike/valve, garante mapas em cstrike/maps e converte tudo para minusculo
 COPY parte*.zip /server/
-RUN for f in /server/parte*.zip; do unzip -oq "$f"; rm -f "$f"; done \
-    && CSTRIKE_DIR=$(find /server -maxdepth 3 -iname "cstrike" -type d | head -n 1) \
-    && if [ -n "$CSTRIKE_DIR" ] && [ "$CSTRIKE_DIR" != "/server/cstrike" ]; then cp -rn "$CSTRIKE_DIR"/. /server/cstrike/; fi \
-    && VALVE_DIR=$(find /server -maxdepth 3 -iname "valve" -type d | head -n 1) \
-    && if [ -n "$VALVE_DIR" ] && [ "$VALVE_DIR" != "/server/valve" ]; then cp -rn "$VALVE_DIR"/. /server/valve/; fi \
-    && mkdir -p /server/valve/dlls /server/cstrike/dlls /server/cstrike/maps \
+RUN mkdir -p /server/extracted /server/valve/dlls /server/cstrike/dlls /server/cstrike/maps \
+    && for f in /server/parte*.zip; do unzip -oq "$f" -d /server/extracted; rm -f "$f"; done \
+    && CSTRIKE_DIR=$(find /server/extracted -maxdepth 4 -iname "cstrike" -type d | head -n 1) \
+    && if [ -n "$CSTRIKE_DIR" ]; then cp -rn "$CSTRIKE_DIR"/. /server/cstrike/; fi \
+    && VALVE_DIR=$(find /server/extracted -maxdepth 4 -iname "valve" -type d | head -n 1) \
+    && if [ -n "$VALVE_DIR" ]; then cp -rn "$VALVE_DIR"/. /server/valve/; fi \
     && for d in maps models sprites sound overviews gfx media resource dlls; do \
-         if [ -d "/server/$d" ]; then cp -rn "/server/$d"/. "/server/cstrike/$d/"; rm -rf "/server/$d"; fi; \
+         FOUND_DIR=$(find /server/extracted -maxdepth 3 -iname "$d" -type d | head -n 1); \
+         if [ -n "$FOUND_DIR" ]; then cp -rn "$FOUND_DIR"/. "/server/cstrike/$d/"; fi; \
        done \
-    && cp -n /server/*.wad /server/cstrike/ 2>/dev/null || true \
+    && find /server/extracted -iname "*.bsp" -exec cp -n {} /server/cstrike/maps/ \; \
+    && find /server/extracted -iname "*.wad" -exec cp -n {} /server/cstrike/ \; \
+    && rm -rf /server/extracted \
     && python3 -c 'import os; [os.rename(os.path.join(r, n), os.path.join(r, n.lower())) for base in ("/server/cstrike", "/server/valve") for r, d, f in os.walk(base, topdown=False) for n in f+d if n != n.lower()]' \
     && printf 'sv_lan 1\nhostname "CS 1.6 Web Server"\n' > /server/cstrike/server.cfg \
     && python3 -c "import struct; data=b'\x00'*16384; hdr=struct.pack('<4sII',b'WAD3',1,12+len(data)); entry=struct.pack('<IIIccH16s',12,len(data),len(data),b'B',b'\x00',0,b'CONCHARS'); open('/server/valve/gfx.wad','wb').write(hdr+data+entry)" \
     && cp -f /server/valve/gfx.wad /server/cstrike/gfx.wad
 
-# 4. Compila APENAS a biblioteca do servidor (server / cs_amd64.so) com flags compativeis com GCC 11
+# 4. Compila somente a biblioteca dedicada do servidor (cs_amd64.so) usando waf com -j1
 RUN set -e; \
     HAS_64SO=0; \
     for so in /server/cstrike/dlls/*.so; do \
@@ -61,18 +63,13 @@ RUN set -e; \
       fi; \
     done; \
     if [ "$HAS_64SO" -eq 0 ]; then \
-      echo "Compilando somente a DLL do servidor (cs_amd64.so)..."; \
+      echo "Compilando cs_amd64.so nativo via waf (--dedicated -j1)..."; \
       git clone --depth 1 --recursive https://github.com/FWGS/cs16-client.git /tmp/cs16_src; \
       cd /tmp/cs16_src; \
-      cmake -B build \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_CXX_STANDARD=11 \
-        -DCMAKE_CXX_FLAGS="-fpermissive -w" \
-        -DCMAKE_C_FLAGS="-w" \
-        -DSERVER_ONLY=ON; \
-      cmake --build build --target server -j1 || cmake --build build -j1; \
-      BUILT_SO=$(find /tmp/cs16_src/build -name "*.so" | grep -E "server|cs" | head -n 1); \
-      if [ -z "$BUILT_SO" ]; then echo "ERRO CRITICO: Nenhuma .so do servidor foi gerada."; exit 1; fi; \
+      (python3 ./waf configure --dedicated -T release || python3 ./waf configure -T release); \
+      (python3 ./waf build --targets=server -j1 || python3 ./waf build -j1); \
+      BUILT_SO=$(find /tmp/cs16_src -name "cs*.so" -o -name "server*.so" | head -n 1); \
+      if [ -z "$BUILT_SO" ]; then echo "ERRO CRITICO: cs_amd64.so nao foi gerada."; exit 1; fi; \
       echo "DLL gerada com sucesso: $BUILT_SO"; \
       cp -f "$BUILT_SO" /server/cstrike/dlls/cs_amd64.so; \
       cp -f "$BUILT_SO" /server/cstrike/dlls/cs.so; \
@@ -102,13 +99,14 @@ function refreshPorts() {
     const found = new Set();
     for (const line of out.split("\n")) {
       const cols = line.trim().split(/\s+/);
-      const localCol = cols[0] === "udp" ? cols[4] : cols[3];
-      if (localCol) {
-        const m = localCol.match(/:(\d+)$/);
-        if (m) {
-          const p = Number(m[1]);
-          if (p > 1024 && !activeNodePorts.has(p)) {
-            found.add(p);
+      for (const col of [cols[3], cols[4]]) {
+        if (col) {
+          const m = col.match(/:(\d+)$/);
+          if (m) {
+            const p = Number(m[1]);
+            if (p > 1024 && !activeNodePorts.has(p)) {
+              found.add(p);
+            }
           }
         }
       }
@@ -139,6 +137,7 @@ wss.on("connection", (ws) => {
   let myPort = 0;
   let prefix = null;
   let closed = false;
+  let txCount = 0;
 
   const cleanup = () => {
     if (!closed) {
@@ -159,7 +158,11 @@ wss.on("connection", (ws) => {
     console.log("Jogador conectando! Alvo UDP:", cachedPorts.join(","));
   });
 
-  udp.on("message", (msg) => {
+  udp.on("message", (msg, rinfo) => {
+    if (txCount < 5) {
+      txCount++;
+      console.log("TX UDP de :" + rinfo.port + " (" + msg.length + "b)");
+    }
     if (ws.readyState === WebSocket.OPEN) {
       ws.send(prefix ? Buffer.concat([prefix, msg]) : msg);
     }
@@ -192,7 +195,7 @@ server.listen(PORT, "0.0.0.0", () => {
 });
 EOF
 
-# 6. Script de inicializacao com diagnostico de DLL/mapas e protecao contra CRLF
+# 6. Script de inicializacao usando -port 27015 e protegido contra CRLF
 RUN cat << 'EOF' > /server/start.sh
 #!/bin/sh
 cd /server
