@@ -1,35 +1,26 @@
 FROM ubuntu:22.04
 ENV DEBIAN_FRONTEND=noninteractive
 
-# 1. Dependencias essenciais e ferramentas de build para o waf
+# 1. Dependencias essenciais e ferramentas de compilacao
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates python3 nodejs npm libc6 libstdc++6 libgcc-s1 \
-    coreutils iproute2 unzip wget tar xz-utils file git g++ make pkg-config \
+    coreutils iproute2 unzip wget tar xz-utils file git g++ gcc make cmake pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /server
 
-# 2. Baixa e organiza o motor oficial Xash3D FWGS Linux (64-bit)
-RUN python3 -c 'import json, urllib.request; \
-req = urllib.request.Request("https://api.github.com/repos/FWGS/xash3d-fwgs/releases", headers={"User-Agent": "DockerBuild"}); \
-releases = json.loads(urllib.request.urlopen(req).read().decode()); \
-assets = [a["browser_download_url"] for r in releases for a in r.get("assets", []) if "linux" in a["name"].lower() and ("amd64" in a["name"].lower() or "x86_64" in a["name"].lower()) and a["name"].endswith(".tar.gz")]; \
-ded = [u for u in assets if "dedicated" in u.lower()]; \
-url = ded[0] if ded else assets[0]; \
-print("Baixando Xash3D FWGS:", url); \
-urllib.request.urlretrieve(url, "/tmp/xash.tar.gz")' \
-    && tar -xzf /tmp/xash.tar.gz -C /server \
-    && rm -f /tmp/xash.tar.gz \
-    && LIBXASH=$(find /server -name "libxash.so" | head -n 1) \
-    && if [ -n "$LIBXASH" ]; then \
-         ENGINE_DIR=$(dirname "$LIBXASH"); \
-         if [ "$ENGINE_DIR" != "/server" ]; then cp -rn "$ENGINE_DIR"/* /server/; fi; \
-       fi \
-    && for bin in xashds xash xash3d; do \
-         FOUND_BIN=$(find /server -maxdepth 3 -name "$bin" -type f | head -n 1); \
-         if [ ! -f /server/xashds ] && [ -n "$FOUND_BIN" ]; then cp "$FOUND_BIN" /server/xashds; fi; \
-       done \
-    && chmod +x /server/xashds
+# 2. Clona e compila o motor oficial Xash3D FWGS Linux 64-bit direto da fonte (sem depender da API do GitHub)
+RUN set -e; \
+    echo "Clonando e compilando Xash3D FWGS (servidor dedicado 64-bit)..."; \
+    git clone --depth 1 --recursive https://github.com/FWGS/xash3d-fwgs.git /tmp/xash_src; \
+    cd /tmp/xash_src; \
+    (python3 ./waf configure -T release --dedicated || python3 ./waf configure -T release -d || python3 ./waf configure -T release); \
+    python3 ./waf build -j1; \
+    find /tmp/xash_src/build -type f \( -name "xashds" -o -name "xash" -o -name "*.so" \) -exec cp -f {} /server/ \; ; \
+    if [ ! -f /server/xashds ] && [ -f /server/xash ]; then cp -f /server/xash /server/xashds; fi; \
+    if [ ! -f /server/xashds ]; then echo "ERRO CRITICO: xashds nao foi gerado."; exit 1; fi; \
+    chmod +x /server/xashds; \
+    rm -rf /tmp/xash_src
 
 # 3. Extrai ZIPs, organiza cstrike/valve, garante mapas em cstrike/maps e converte tudo para minusculo
 COPY parte*.zip /server/
@@ -51,7 +42,7 @@ RUN mkdir -p /server/extracted /server/valve/dlls /server/cstrike/dlls /server/c
     && python3 -c "import struct; data=b'\x00'*16384; hdr=struct.pack('<4sII',b'WAD3',1,12+len(data)); entry=struct.pack('<IIIccH16s',12,len(data),len(data),b'B',b'\x00',0,b'CONCHARS'); open('/server/valve/gfx.wad','wb').write(hdr+data+entry)" \
     && cp -f /server/valve/gfx.wad /server/cstrike/gfx.wad
 
-# 4. Compila somente a biblioteca dedicada do servidor (cs_amd64.so) usando waf com -j1
+# 4. Compila somente a biblioteca do servidor (cs_amd64.so) usando waf com -j1
 RUN set -e; \
     HAS_64SO=0; \
     for so in /server/cstrike/dlls/*.so; do \
@@ -68,9 +59,9 @@ RUN set -e; \
       cd /tmp/cs16_src; \
       (python3 ./waf configure --dedicated -T release || python3 ./waf configure -T release); \
       (python3 ./waf build --targets=server -j1 || python3 ./waf build -j1); \
-      BUILT_SO=$(find /tmp/cs16_src -name "cs*.so" -o -name "server*.so" | head -n 1); \
+      BUILT_SO=$(find /tmp/cs16_src/build -name "*.so" | grep -vE "client|menu" | head -n 1); \
       if [ -z "$BUILT_SO" ]; then echo "ERRO CRITICO: cs_amd64.so nao foi gerada."; exit 1; fi; \
-      echo "DLL gerada com sucesso: $BUILT_SO"; \
+      echo "DLL do servidor gerada com sucesso: $BUILT_SO"; \
       cp -f "$BUILT_SO" /server/cstrike/dlls/cs_amd64.so; \
       cp -f "$BUILT_SO" /server/cstrike/dlls/cs.so; \
       rm -rf /tmp/cs16_src; \
