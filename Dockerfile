@@ -1,11 +1,11 @@
 FROM ubuntu:22.04
 ENV DEBIAN_FRONTEND=noninteractive
 
-# 1. Dependencias essenciais
+# 1. Dependencias essenciais e bibliotecas de compilacao
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates python3 nodejs npm libc6 libstdc++6 libgcc-s1 \
     coreutils iproute2 unzip wget tar xz-utils file git g++ cmake make \
-    libsdl2-dev libfontconfig1-dev libfreetype6-dev \
+    libsdl2-dev libgl1-mesa-dev libx11-dev \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /server
@@ -32,20 +32,24 @@ urllib.request.urlretrieve(url, "/tmp/xash.tar.gz")' \
        done \
     && chmod +x /server/xashds
 
-# 3. Extrai ZIP, FORÇA TUDO PARA MINÚSCULO (Resolve: map doesn't exist) e gera gfx.wad
+# 3. Extrai ZIP, organiza pastas (mesmo se o zip nao tiver subpasta cstrike/) e converte para minusculo
 COPY parte*.zip /server/
 RUN for f in /server/parte*.zip; do unzip -oq "$f"; rm -f "$f"; done \
-    && CSTRIKE_DIR=$(find /server -maxdepth 3 -name cstrike -type d | head -n 1) \
-    && if [ -n "$CSTRIKE_DIR" ] && [ "$CSTRIKE_DIR" != "/server/cstrike" ]; then cp -rn "$CSTRIKE_DIR" /server/; fi \
-    && VALVE_DIR=$(find /server -maxdepth 3 -name valve -type d | head -n 1) \
-    && if [ -n "$VALVE_DIR" ] && [ "$VALVE_DIR" != "/server/valve" ]; then cp -rn "$VALVE_DIR" /server/; fi \
+    && CSTRIKE_DIR=$(find /server -maxdepth 3 -iname "cstrike" -type d | head -n 1) \
+    && if [ -n "$CSTRIKE_DIR" ] && [ "$CSTRIKE_DIR" != "/server/cstrike" ]; then cp -rn "$CSTRIKE_DIR"/. /server/cstrike/; fi \
+    && VALVE_DIR=$(find /server -maxdepth 3 -iname "valve" -type d | head -n 1) \
+    && if [ -n "$VALVE_DIR" ] && [ "$VALVE_DIR" != "/server/valve" ]; then cp -rn "$VALVE_DIR"/. /server/valve/; fi \
     && mkdir -p /server/valve/dlls /server/cstrike/dlls /server/cstrike/maps \
-    && python3 -c 'import os; [os.rename(os.path.join(r, n), os.path.join(r, n.lower())) for r, d, f in os.walk("/server/cstrike", topdown=False) for n in f+d if n != n.lower()]' \
+    && for d in maps models sprites sound overviews gfx media resource dlls; do \
+         if [ -d "/server/$d" ]; then cp -rn "/server/$d"/. "/server/cstrike/$d/"; rm -rf "/server/$d"; fi; \
+       done \
+    && cp -n /server/*.wad /server/cstrike/ 2>/dev/null || true \
+    && python3 -c 'import os; [os.rename(os.path.join(r, n), os.path.join(r, n.lower())) for base in ("/server/cstrike", "/server/valve") for r, d, f in os.walk(base, topdown=False) for n in f+d if n != n.lower()]' \
     && printf 'sv_lan 1\nhostname "CS 1.6 Web Server"\n' > /server/cstrike/server.cfg \
     && python3 -c "import struct; data=b'\x00'*16384; hdr=struct.pack('<4sII',b'WAD3',1,12+len(data)); entry=struct.pack('<IIIccH16s',12,len(data),len(data),b'B',b'\x00',0,b'CONCHARS'); open('/server/valve/gfx.wad','wb').write(hdr+data+entry)" \
     && cp -f /server/valve/gfx.wad /server/cstrike/gfx.wad
 
-# 4. Compila DLL (Resolve: Failed to find library) usando 1 núcleo apenas (-j1) para evitar estourar a memória
+# 4. Compila APENAS a biblioteca do servidor (server / cs_amd64.so) com flags compativeis com GCC 11
 RUN set -e; \
     HAS_64SO=0; \
     for so in /server/cstrike/dlls/*.so; do \
@@ -57,13 +61,18 @@ RUN set -e; \
       fi; \
     done; \
     if [ "$HAS_64SO" -eq 0 ]; then \
-      echo "Compilando cs_amd64.so nativo (com -j1 para poupar memoria RAM)..."; \
+      echo "Compilando somente a DLL do servidor (cs_amd64.so)..."; \
       git clone --depth 1 --recursive https://github.com/FWGS/cs16-client.git /tmp/cs16_src; \
       cd /tmp/cs16_src; \
-      cmake -B build -DCMAKE_BUILD_TYPE=Release; \
-      cmake --build build -j1; \
-      BUILT_SO=$(find /tmp/cs16_src -name "cs.so" -o -name "cs_amd64.so" | head -n 1); \
-      if [ -z "$BUILT_SO" ]; then echo "ERRO CRITICO: A DLL nao foi gerada."; exit 1; fi; \
+      cmake -B build \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_CXX_STANDARD=11 \
+        -DCMAKE_CXX_FLAGS="-fpermissive -w" \
+        -DCMAKE_C_FLAGS="-w" \
+        -DSERVER_ONLY=ON; \
+      cmake --build build --target server -j1 || cmake --build build -j1; \
+      BUILT_SO=$(find /tmp/cs16_src/build -name "*.so" | grep -E "server|cs" | head -n 1); \
+      if [ -z "$BUILT_SO" ]; then echo "ERRO CRITICO: Nenhuma .so do servidor foi gerada."; exit 1; fi; \
       echo "DLL gerada com sucesso: $BUILT_SO"; \
       cp -f "$BUILT_SO" /server/cstrike/dlls/cs_amd64.so; \
       cp -f "$BUILT_SO" /server/cstrike/dlls/cs.so; \
@@ -150,7 +159,7 @@ wss.on("connection", (ws) => {
     console.log("Jogador conectando! Alvo UDP:", cachedPorts.join(","));
   });
 
-  udp.on("message", (msg, rinfo) => {
+  udp.on("message", (msg) => {
     if (ws.readyState === WebSocket.OPEN) {
       ws.send(prefix ? Buffer.concat([prefix, msg]) : msg);
     }
@@ -183,10 +192,15 @@ server.listen(PORT, "0.0.0.0", () => {
 });
 EOF
 
-# 6. Script de inicializacao com detecção automática lower-case
+# 6. Script de inicializacao com diagnostico de DLL/mapas e protecao contra CRLF
 RUN cat << 'EOF' > /server/start.sh
 #!/bin/sh
 cd /server
+
+echo "=== Conteudo de /server/cstrike/dlls ==="
+ls -la /server/cstrike/dlls
+echo "=== Mapas disponiveis em /server/cstrike/maps ==="
+ls -la /server/cstrike/maps | head -n 15
 
 MAP_NAME="de_dust2"
 if [ ! -f "/server/cstrike/maps/de_dust2.bsp" ]; then
@@ -202,8 +216,8 @@ sleep 1
 
 while true; do
   echo "=== Iniciando servidor CS 1.6 (xashds) ==="
-  stdbuf -oL -eL ./xashds -game cstrike +ip 0.0.0.0 +port 27015 +sv_lan 1 +map "$MAP_NAME" +maxplayers 16 -console 2>&1
-  echo "=== xashds caiu com codigo $? ==="
+  stdbuf -oL -eL ./xashds -game cstrike -port 27015 +ip 0.0.0.0 +sv_lan 1 +map "$MAP_NAME" +maxplayers 16 -console 2>&1
+  echo "=== xashds saiu com codigo $? ==="
   sleep 5
 done
 EOF
