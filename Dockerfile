@@ -1,20 +1,20 @@
 FROM ubuntu:22.04
 ENV DEBIAN_FRONTEND=noninteractive
 
-# 1. Dependencias essenciais e ferramentas de compilacao
+# 1. Dependencias essenciais e bibliotecas de build (inclui libsdl2-dev para o waf)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates python3 nodejs npm libc6 libstdc++6 libgcc-s1 \
-    coreutils iproute2 unzip wget tar xz-utils file git g++ gcc make cmake pkg-config \
+    coreutils iproute2 unzip wget tar xz-utils file git g++ gcc make cmake pkg-config libsdl2-dev \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /server
 
-# 2. Clona e compila o motor oficial Xash3D FWGS Linux 64-bit direto da fonte (sem depender da API do GitHub)
+# 2. Clona e compila o motor oficial Xash3D FWGS Linux 64-bit com --64bits
 RUN set -e; \
-    echo "Clonando e compilando Xash3D FWGS (servidor dedicado 64-bit)..."; \
+    echo "Clonando e compilando Xash3D FWGS (64-bit)..."; \
     git clone --depth 1 --recursive https://github.com/FWGS/xash3d-fwgs.git /tmp/xash_src; \
     cd /tmp/xash_src; \
-    (python3 ./waf configure -T release --dedicated || python3 ./waf configure -T release -d || python3 ./waf configure -T release); \
+    (python3 ./waf configure -T release --64bits --dedicated || python3 ./waf configure -T release --64bits); \
     python3 ./waf build -j1; \
     find /tmp/xash_src/build -type f \( -name "xashds" -o -name "xash" -o -name "*.so" \) -exec cp -f {} /server/ \; ; \
     if [ ! -f /server/xashds ] && [ -f /server/xash ]; then cp -f /server/xash /server/xashds; fi; \
@@ -42,7 +42,7 @@ RUN mkdir -p /server/extracted /server/valve/dlls /server/cstrike/dlls /server/c
     && python3 -c "import struct; data=b'\x00'*16384; hdr=struct.pack('<4sII',b'WAD3',1,12+len(data)); entry=struct.pack('<IIIccH16s',12,len(data),len(data),b'B',b'\x00',0,b'CONCHARS'); open('/server/valve/gfx.wad','wb').write(hdr+data+entry)" \
     && cp -f /server/valve/gfx.wad /server/cstrike/gfx.wad
 
-# 4. Compila somente a biblioteca do servidor (cs_amd64.so) usando waf com -j1
+# 4. Compila a biblioteca do servidor (cs_amd64.so) com --64bits e -j1
 RUN set -e; \
     HAS_64SO=0; \
     for so in /server/cstrike/dlls/*.so; do \
@@ -54,10 +54,10 @@ RUN set -e; \
       fi; \
     done; \
     if [ "$HAS_64SO" -eq 0 ]; then \
-      echo "Compilando cs_amd64.so nativo via waf (--dedicated -j1)..."; \
+      echo "Compilando cs_amd64.so nativo via waf (--64bits -j1)..."; \
       git clone --depth 1 --recursive https://github.com/FWGS/cs16-client.git /tmp/cs16_src; \
       cd /tmp/cs16_src; \
-      (python3 ./waf configure --dedicated -T release || python3 ./waf configure -T release); \
+      (python3 ./waf configure -T release --64bits --dedicated || python3 ./waf configure -T release --64bits); \
       (python3 ./waf build --targets=server -j1 || python3 ./waf build -j1); \
       BUILT_SO=$(find /tmp/cs16_src/build -name "*.so" | grep -vE "client|menu" | head -n 1); \
       if [ -z "$BUILT_SO" ]; then echo "ERRO CRITICO: cs_amd64.so nao foi gerada."; exit 1; fi; \
