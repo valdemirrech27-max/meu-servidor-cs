@@ -2,23 +2,27 @@
 FROM ubuntu:22.04
 ENV DEBIAN_FRONTEND=noninteractive
 
-# 1. Dependencias. O CS 1.6 original (cs.so) e 32-bit, entao o engine tambem precisa ser 32-bit.
+# 1. Dependências (CORRIGIDO: adicionadas bibliotecas de desenvolvimento de 32 bits)
+# O Xash3D precisa de SDL2, freetype, etc. de 32 bits para compilar o servidor dedicado
 RUN dpkg --add-architecture i386 \
     && apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates python3 nodejs npm \
     coreutils unzip wget tar xz-utils file git make pkg-config \
     gcc g++ gcc-multilib g++-multilib \
     libc6:i386 libstdc++6:i386 libgcc-s1:i386 \
+    libsdl2-dev:i386 libfreetype-dev:i386 libfontconfig-dev:i386 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /server
 
-# 2. Compila o Xash3D FWGS (dedicated server, 32-bit, que e o padrao em x86_64)
+# 2. Compila o Xash3D FWGS (dedicated server, 32-bit)
 RUN set -e; \
     echo "Clonando e compilando Xash3D FWGS (32-bit dedicated)..."; \
     git clone --depth 1 --recursive --shallow-submodules https://github.com/FWGS/xash3d-fwgs.git /tmp/xash_src; \
     cd /tmp/xash_src; \
+    # Garante que o pkg-config encontre as bibliotecas de 32 bits
     export PKG_CONFIG_PATH=/usr/lib/i386-linux-gnu/pkgconfig; \
+    # --dedicated pode ser omitido se as libs estiverem corretas, mas mantemos para segurança
     python3 ./waf configure -T release --dedicated; \
     python3 ./waf build -j2; \
     find build -type f -name "*.so" -exec cp -f {} /server/ \; ; \
@@ -30,7 +34,7 @@ RUN set -e; \
     file /server/xashds | grep -q "32-bit" || { echo "ERRO CRITICO: engine nao e 32-bit."; exit 1; }; \
     cd /; rm -rf /tmp/xash_src
 
-# 3. Extrai os ZIPs e organiza cstrike/valve
+# 3. Extrai os ZIPs e organiza cstrike/valve (código original mantido, parece OK)
 COPY parte*.zip /server/
 RUN <<'EOF'
 set -e
@@ -65,7 +69,7 @@ find /server/extracted -iname "*.wad" -exec cp -n {} /server/cstrike/ \;
 rm -rf /server/extracted
 EOF
 
-# 3b. Converte nomes para minusculo e cria arquivos essenciais somente se estiverem faltando
+# 3b. Converte nomes para minúsculo e cria arquivos essenciais (código original mantido)
 RUN python3 - <<'PY'
 import os, shutil, struct
 
@@ -93,7 +97,7 @@ def ensure(path, content, binary=False):
     with open(path, "wb" if binary else "w") as f:
         f.write(content)
 
-# gfx.wad minimo (so cria se nao existir)
+# gfx.wad mínimo
 data = b"\x00" * 16384
 hdr = struct.pack("<4sII", b"WAD3", 1, 12 + len(data))
 entry = struct.pack("<IIIBBH16s", 12, len(data), len(data), 0x42, 0, 0, b"CONCHARS")
@@ -119,7 +123,7 @@ ensure("/server/cstrike/liblist.gam",
 ensure("/server/cstrike/server.cfg", 'sv_lan 1\nhostname "CS 1.6 Web Server"\n')
 PY
 
-# 4. Valida a DLL do servidor (cs.so 32-bit original do CS 1.6, vinda dos ZIPs)
+# 4. Valida a DLL do servidor (cs.so 32-bit) - código original mantido
 RUN <<'EOF'
 set -e
 SO=$(find /server/cstrike/dlls -maxdepth 1 -type f -name "*.so" | head -n 1)
@@ -135,8 +139,11 @@ if [ "$SO" != "/server/cstrike/dlls/cs.so" ]; then
 fi
 EOF
 
-# 5. Proxy HTTP + WebSocket -> UDP
-RUN mkdir -p /server/proxy && cd /server/proxy && npm init -y && npm install ws@8
+# 5. Proxy HTTP + WebSocket -> UDP (CORRIGIDO: separado npm init e install para evitar falhas em cadeia)
+RUN mkdir -p /server/proxy && cd /server/proxy && npm init -y
+RUN cd /server/proxy && npm install ws@8
+
+# Cria o index.js do proxy (conteúdo igual ao seu, mantido)
 RUN cat << 'EOF' > /server/proxy/index.js
 const http = require("http");
 const WebSocket = require("ws");
@@ -211,7 +218,7 @@ server.listen(PORT, "0.0.0.0", () => {
 });
 EOF
 
-# 6. Script de inicializacao
+# 6. Script de inicialização (mantido)
 RUN cat << 'EOF' > /server/start.sh
 #!/bin/sh
 cd /server
