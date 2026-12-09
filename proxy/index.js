@@ -5,7 +5,7 @@ const dgram = require("dgram");
 const PORT = Number(process.env.PORT) || 8080;
 const XASH_HOST = "127.0.0.1";
 const XASH_PORT = Number(process.env.XASH_PORT) || 27015;
-const OOB_MARKER = Buffer.from([0xff, 0xff, 0xff, 0xff]);
+const PORT_CMD = Buffer.from([0xff, 0xff, 0xff, 0xff, 0x70, 0x6f, 0x72, 0x74]);
 
 const server = http.createServer((req, res) => {
   res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
@@ -16,11 +16,10 @@ const wss = new WebSocket.Server({ server });
 
 wss.on("connection", (ws) => {
   const udp = dgram.createSocket("udp4");
-  let headerLen = null;     // Detectado uma unica vez (0 = UDP puro, 6 = [IP][Porta])
-  let clientHeader = null;  // Guarda os bytes exatos do cabecalho para devolver ao cliente
+  let clientHeader = null; // 6 bytes: [IP 4 bytes][Porta 2 bytes]
   let closed = false;
-  let rxLogged = false;
-  let txLogged = false;
+  let rxCount = 0;
+  let txCount = 0;
 
   const cleanup = () => {
     if (!closed) {
@@ -39,43 +38,37 @@ wss.on("connection", (ws) => {
     console.log(`Jogador conectado (porta local :${localPort} -> ${XASH_HOST}:${XASH_PORT})`);
   });
 
-  // Resposta do xashds -> devolve ao navegador mantendo o formato original do cliente
+  // Resposta do xashds -> devolve ao navegador com o cabeçalho de 6 bytes
   udp.on("message", (msg) => {
-    if (closed || ws.readyState !== WebSocket.OPEN) return;
-    if (!txLogged) {
-      txLogged = true;
-      console.log(`Resposta do xashds recebida (${msg.length} bytes) -> enviando ao navegador`);
+    if (closed || !clientHeader || ws.readyState !== WebSocket.OPEN) return;
+    if (txCount < 3) {
+      txCount++;
+      console.log(`TX xashds -> navegador (${msg.length} bytes)`);
     }
-    if (headerLen && clientHeader) {
-      ws.send(Buffer.concat([clientHeader, msg]));
-    } else {
-      ws.send(msg);
-    }
+    ws.send(Buffer.concat([clientHeader, msg]));
   });
 
-  // Pacote do navegador -> detecta o formato uma vez e encaminha ao xashds
+  // Pacote do navegador -> filtra pacote de controle "port" e encaminha payload ao xashds
   ws.on("message", (data) => {
     if (closed) return;
     const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
     if (buf.length === 0) return;
 
-    if (headerLen === null) {
-      const idx = buf.indexOf(OOB_MARKER);
-      if (idx === -1) return;
-      headerLen = idx;
-      console.log(`Formato detectado: cabecalho de ${headerLen} bytes (hex: ${buf.subarray(0, Math.min(12, buf.length)).toString("hex")})`);
+    // 1. Pacote de controle do cliente web (\xff\xff\xff\xffport + 2 bytes): nao enviar ao xashds
+    if (buf.length === 10 && buf.subarray(0, 8).equals(PORT_CMD)) {
+      const virtualPort = buf.readUInt16BE(8);
+      console.log(`Handshake do cliente web recebido (porta virtual :${virtualPort})`);
+      return;
     }
 
-    if (buf.length <= headerLen) return;
+    // 2. Pacote normal de jogo: [4 bytes IP][2 bytes Porta][payload UDP]
+    if (buf.length <= 6) return;
+    clientHeader = buf.subarray(0, 6);
+    const payload = buf.subarray(6);
 
-    if (headerLen > 0) {
-      clientHeader = buf.subarray(0, headerLen);
-    }
-
-    const payload = buf.subarray(headerLen);
-    if (!rxLogged) {
-      rxLogged = true;
-      console.log(`Primeiro pacote encaminhado ao xashds (${payload.length} bytes)`);
+    if (rxCount < 3) {
+      rxCount++;
+      console.log(`RX navegador -> xashds (${payload.length} bytes, hex: ${payload.subarray(0, 8).toString("hex")})`);
     }
     udp.send(payload, XASH_PORT, XASH_HOST);
   });
